@@ -6,7 +6,8 @@
 详情导出结构（示例数据验证）：
 - 工作表“基本信息&商品信息”：表头区域为“标签/值”成对排列，第 22 行为明细表头
   （项号、商品编号、成交数量、单价、总价、币制...），其后为明细行；
-- 工作表“随附单证信息”：表头为“随附单证代码/单证编号”，代码 a 表示保税核注清单。
+- 工作表“随附单证信息”：表头为“随附单证代码/单证编号”，代码默认为 a 表示保税核注清单
+  （可通过配置“业务参数.核注清单随附单证代码”修改）。
 
 表头行、标签与列名可能随单一窗口版本变化，解析不使用固定行列：
 - 明细表头按“项号 + 成交数量 + 总价”在整表中定位，明细列按列名（含别名）取索引；
@@ -142,7 +143,7 @@ class Declaration:
     attached_docs: List[Tuple[str, str]] = field(default_factory=list)
     bonded_nos: List[str] = field(default_factory=list)
     source_file: str = ""
-    export_date_from_list = False       # 出口日期是否取自列表导出
+    export_date_from_list: bool = False  # 出口日期是否取自列表导出
 
     @property
     def currency(self) -> str:
@@ -304,7 +305,7 @@ def _read_attached_docs(workbook) -> List[Tuple[str, str]]:
 
 
 def parse_detail(path, supervision_mode: str = "", export_date_fallback: Optional[date] = None,
-                 unified_no: str = "") -> Declaration:
+                 unified_no: str = "", bonded_doc_codes: Optional[List[str]] = None) -> Declaration:
     """解析报关单详情导出 Excel
 
     Args:
@@ -312,12 +313,15 @@ def parse_detail(path, supervision_mode: str = "", export_date_fallback: Optiona
         supervision_mode: 列表导出中的中文监管方式（判断“进料”用中文名，详情里只有代码）
         export_date_fallback: 详情“进/出口日期”为空时的兜底日期（列表导出的进出口日期）
         unified_no: 列表导出的统一编号（详情中缺失时补齐）
+        bonded_doc_codes: 随附单证信息中代表保税核注清单的代码（配置项，默认 a）
     """
     path = Path(path)
     if not path.exists():
         raise ParseError(f"报关单详情文件不存在: {path}")
 
-    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    # 不用 read_only：部分详情导出的 <dimension> 比实际行少（如声明到 B3 但有多行数据），
+    # openpyxl 只读模式会按 dimension 截断，导致随附单证最后几行取不到
+    workbook = openpyxl.load_workbook(path, data_only=True)
     try:
         sheet = _find_sheet(workbook, "基本信息")
         if sheet is None and workbook.worksheets:
@@ -370,8 +374,12 @@ def parse_detail(path, supervision_mode: str = "", export_date_fallback: Optiona
     declaration.export_date_from_list = from_list
 
     bonded_codes = {code.strip().lower() for code, _ in attached_docs}
+    bonded_doc_codes = {
+        str(code).strip().lower()
+        for code in (bonded_doc_codes or [BONDED_DOC_CODE]) if str(code).strip()
+    }
     declaration.bonded_nos = sorted({
-        number for code, number in attached_docs if code.strip().lower() == BONDED_DOC_CODE
+        number for code, number in attached_docs if code.strip().lower() in bonded_doc_codes
     })
     if not declaration.currency:
         raise ParseError(f"详情导出明细缺少币制: {no}")

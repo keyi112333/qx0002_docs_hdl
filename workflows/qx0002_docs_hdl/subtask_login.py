@@ -9,16 +9,8 @@
 from core.task_base import TaskBase
 from log.loggingConfig import logger
 from utils.credential import get_password
-from web.browser import BrowserManager
+from web.browser import create_browser
 from web.single_window.login import SingleWindowLogin
-
-
-def _as_bool(value, default: bool = False) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    return str(value).strip().lower() in ("true", "1", "yes", "是")
 
 
 class SingleWindowLoginSubtask(TaskBase):
@@ -43,13 +35,11 @@ class SingleWindowLoginSubtask(TaskBase):
         logger.info(f"读取卡口令: {company_name} -> Windows凭据 {credential_target}")
         password = get_password(credential_target)
 
-        headless = _as_bool(config.get("系统配置.无头模式", False))
-        channel = config.get("系统配置.浏览器通道", "msedge")
         url = config.get("系统配置.单一窗口地址", "https://www.singlewindow.cn/#/")
         page_timeout = int(config.get("系统配置.页面超时(秒)", 30)) * 1000
         login_timeout = int(config.get("系统配置.登录超时(秒)", 120)) * 1000
 
-        browser = BrowserManager(headless=headless, channel=channel)
+        browser = create_browser(config)
         browser.start()
         self.context.set_browser("single_window", browser)
         self.context.set("current_company", self.company)

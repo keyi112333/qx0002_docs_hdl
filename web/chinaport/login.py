@@ -28,6 +28,8 @@ INTEL_CHECKBOX = "#checkboxIntel"
 SUBMIT_LOGIN_NAME = re.compile(r"登\s+录")
 EXPORT_TAX_REFUND_LINK = re.compile("出口退税联网稽查")
 DECLARATION_QUERY_ENTRY = "报关单查询下载"
+# U盾未插好/驱动异常时会弹出“连接卡介质失败（错误代码：50040/50070/...）”
+CARD_ERROR_HINT = "连接卡介质失败"
 
 
 class ChinaPortLogin(BasePage):
@@ -76,13 +78,50 @@ class ChinaPortLogin(BasePage):
         return True
 
     def _wait_login_result(self, timeout: int) -> None:
-        """等待登录完成：登录表单消失后重新进入首页"""
+        """等待登录完成：登录表单消失后重新进入首页
+
+        U盾未插好/驱动异常时会弹出“连接卡介质失败（错误代码：50040/50070/...）”，
+        命中后关闭弹窗并立即报错，避免等到登录超时。
+        """
+        deadline = time.time() + timeout / 1000
+        password_input = self.page.get_by_role("textbox", name=CARD_PASSWORD_INPUT)
+        while time.time() < deadline:
+            card_error = self._dismiss_card_error()
+            if card_error:
+                raise RuntimeError(
+                    f"中国电子口岸登录失败: {card_error}（U盾连接失败，请检查U盾是否插好、驱动是否正常）"
+                )
+            if password_input.count() == 0:
+                logger.info("电子口岸登录表单已消失，登录完成")
+                return
+            self.page.wait_for_timeout(500)
+        raise RuntimeError("中国电子口岸登录超时，请检查U盾是否就绪、卡口令是否正确")
+
+    def _dismiss_card_error(self) -> str:
+        """处理U盾连接失败弹窗：返回提示文本并关闭弹窗"""
+        hint = self._visible_locator(self.page.get_by_text(CARD_ERROR_HINT))
+        if hint is None:
+            return ""
         try:
-            self.page.get_by_role("textbox", name=CARD_PASSWORD_INPUT).wait_for(
-                state="detached", timeout=timeout
-            )
-        except PlaywrightTimeoutError:
-            raise RuntimeError("中国电子口岸登录超时，请检查U盾是否就绪、卡口令是否正确") from None
+            text = " ".join(hint.inner_text().split())
+        except Exception:
+            text = CARD_ERROR_HINT
+        logger.warning(f"电子口岸登录页提示U盾连接失败: {text}")
+
+        for locator in (
+            self.page.locator("a.layui-layer-btn0"),
+            self.page.get_by_role("button", name="确定"),
+            self.page.get_by_text("确定", exact=True),
+        ):
+            button = self._visible_locator(locator)
+            if button is None:
+                continue
+            try:
+                button.click(timeout=3000)
+                break
+            except Exception as e:
+                logger.warning(f"关闭U盾连接失败提示失败: {e}")
+        return text
 
     def open_export_tax_refund(self):
         """从首页进入出口退税联网稽查，返回应用新窗口的页面对象"""

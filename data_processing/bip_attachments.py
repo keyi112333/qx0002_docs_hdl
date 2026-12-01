@@ -18,6 +18,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from data_processing.rules import (
+    DOC_BONDED,
+    DOC_DECLARATION,
+    DOC_ENTRUST,
+    DOC_INVOICE,
+    DOC_PACKING,
+    DOC_RELEASE,
+)
 from log.loggingConfig import logger
 
 DEFAULT_DSN = "10.98.7.31:1522/orcl"
@@ -46,6 +54,15 @@ COL_TIME_ALIASES = ("OP_TIME", "操作时间")
 COL_ACTION_ALIASES = ("CZMC", "操作名称")
 # 只有“上传/修改”才算存在附件；“删除”视为已移除
 VALID_ACTIONS = ("上传", "修改")
+# 按 BIP 附件名称识别单据类型（用于判断哪些附件已上传）
+DOC_KEYWORDS = {
+    DOC_DECLARATION: ("报关单",),
+    DOC_RELEASE: ("放行通知单", "放行单"),
+    DOC_ENTRUST: ("电子委托协议", "委托协议", "委托书"),
+    DOC_INVOICE: ("发票",),
+    DOC_PACKING: ("装箱单", "箱单"),
+    DOC_BONDED: ("保税核注清单", "核注清单"),
+}
 
 
 class BipQueryError(Exception):
@@ -67,12 +84,30 @@ class BipAttachmentData:
                 return True
         return False
 
+    def has_bill(self, bill_no: str) -> bool:
+        """该报关单在销售报关单表头中是否存在（视图 left join 会保留无附件单据）"""
+        return bill_no in self.by_bill
+
     def attached_bills(self) -> Set[str]:
         return {no for no in self.by_bill if self.has_attachment(no)}
 
     def bills_without_attachment(self) -> Set[str]:
         """无附件记录的报关单号（CZMC 为空，或仅有“删除”记录）"""
         return {no for no in self.by_bill if not self.has_attachment(no)}
+
+    def uploaded_doc_types(self, bill_no: str) -> Set[str]:
+        """该报关单已上传（或修改后仍保留）的单据类型"""
+        uploaded: Set[str] = set()
+        for row in self.by_bill.get(bill_no, []):
+            if str(row.get("action") or "").strip() not in VALID_ACTIONS:
+                continue
+            filename = str(row.get("filename") or "").strip()
+            if not filename:
+                continue
+            for doc_type, keywords in DOC_KEYWORDS.items():
+                if any(keyword in filename for keyword in keywords):
+                    uploaded.add(doc_type)
+        return uploaded
 
     def summary(self) -> str:
         return (
@@ -83,17 +118,23 @@ class BipAttachmentData:
 
 def fetch_attachment_export(config, save_path) -> Path:
     """直连 Oracle 查询 BIP 附件数据并落盘为 Excel"""
+    sql = str(config.get("查询配置.BIP已上传附件SQL", DEFAULT_SQL) or DEFAULT_SQL).strip()
+    save_path = query_oracle_export(config, sql, save_path, "BIP已上传附件")
+    return save_path
+
+
+def query_oracle_export(config, sql: str, save_path, label: str = "BIP数据") -> Path:
+    """直连 Oracle 执行查询并落盘为 Excel（附件表/单据状态表共用）"""
     dsn = str(config.get("查询配置.BIP数据库连接", DEFAULT_DSN) or DEFAULT_DSN).strip()
     user = str(config.get("查询配置.BIP数据库用户", DEFAULT_USER) or DEFAULT_USER).strip()
     password = str(config.get("查询配置.BIP数据库口令", DEFAULT_PASSWORD) or DEFAULT_PASSWORD).strip()
-    sql = str(config.get("查询配置.BIP已上传附件SQL", DEFAULT_SQL) or DEFAULT_SQL).strip()
 
     try:
         import oracledb
     except ImportError:
         raise BipQueryError("需要安装 oracledb: pip install oracledb") from None
 
-    logger.info(f"查询 BIP 已上传附件数据: {user}@{dsn}")
+    logger.info(f"查询 {label} 数据: {user}@{dsn}")
     try:
         connection = oracledb.connect(user=user, password=password, dsn=dsn, tcp_connect_timeout=10)
     except Exception as e:
@@ -105,14 +146,14 @@ def fetch_attachment_export(config, save_path) -> Path:
         headers = [str(description[0]).upper() for description in cursor.description]
         rows = cursor.fetchall()
     except Exception as e:
-        raise BipQueryError(f"BIP 已上传附件查询失败: {e}") from None
+        raise BipQueryError(f"{label}查询失败: {e}") from None
     finally:
         connection.close()
 
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
     _write_export(save_path, headers, rows, sql)
-    logger.info(f"BIP 已上传附件数据已导出: {save_path}（{len(rows)} 行）")
+    logger.info(f"{label}数据已导出: {save_path}（{len(rows)} 行）")
     return save_path
 
 

@@ -6,9 +6,10 @@
 - 文件名：{公司全称}-报关单和放行单等单据处理流程_运行结果表-{YYYY}.xlsx
 - 存放位置：{日志目录}/{公司全称}/运行结果表/
 - 工作表：绑定失败清单，冻结窗格 C2，共 33 列 + 末尾“最近操作时间段”（第 34 列）
-- 本程序只写第 1～29 列与“最近操作时间段”，OA 四列（30～33）只读不写
+  + “附件上传状态”“BIP报关单存在状态”（第 35～36 列）+“报关单详情导出路径”（第 37 列）
+- 本程序只写第 1～29 列与末尾四列，OA 四列（30～33）只读不写
 - 按报关单号 upsert，不整表重写；保存用“临时文件 + 替换”避免损坏
-- 早期 33 列的结果表在打开时自动补“最近操作时间段”列，不影响原有数据
+- 早期结果表在打开时自动补缺失列，不影响原有数据
 """
 import os
 from datetime import date, datetime
@@ -26,8 +27,15 @@ COL_STATUS = "运行状态"
 COL_REASON = "异常原因"
 COL_START = "开始时间"
 COL_END = "结束时间"
+COL_BIND_STATUS = "绑定状态"
 # 记录该单在单一窗口列表导出中命中的“最近操作时间”分段，逐单查询时重设时间条件
 COL_UPDATE_WINDOW = "最近操作时间段"
+# 记录 BIP 附件上传结果，判断是否需要补传附件
+COL_ATTACH_UPLOAD_STATUS = "附件上传状态"
+# 记录销售报关单在 BIP 是否已存在，判断是否需要执行新增
+COL_BIP_EXISTS = "BIP报关单存在状态"
+# 记录报关单详情导出文件路径，补跑时复用，避免重复导出
+COL_DETAIL_PATH = "报关单详情导出路径"
 
 RESULT_COLUMNS = [
     "销售组织", "报关单号", "贸易种类", "报关客户", "报关币种", "合同号", "报关数量", "报关单价",
@@ -36,8 +44,13 @@ RESULT_COLUMNS = [
     "报税核注清单路径", "报关单路径", "绑定状态", "运行状态", "异常原因", "开始时间", "结束时间",
     "OA处理状态", "OA处理异常原因", "OA处理开始时间", "OA处理结束时间",
     COL_UPDATE_WINDOW,
+    COL_ATTACH_UPLOAD_STATUS,
+    COL_BIP_EXISTS,
+    COL_DETAIL_PATH,
 ]
-WRITABLE_COLUMNS = RESULT_COLUMNS[:29] + [COL_UPDATE_WINDOW]
+WRITABLE_COLUMNS = RESULT_COLUMNS[:29] + [
+    COL_UPDATE_WINDOW, COL_ATTACH_UPLOAD_STATUS, COL_BIP_EXISTS, COL_DETAIL_PATH,
+]
 # 允许写空值（用于清除上次的异常原因）
 ALWAYS_WRITE_COLUMNS = {COL_STATUS, COL_REASON, COL_START, COL_END}
 
@@ -77,7 +90,7 @@ class ResultTable:
             if self.template and self.template.exists():
                 self._create_from_template()
             else:
-                logger.warning(f"未找到运行结果表模板，按 33 列标准表头新建: {self.path}")
+                logger.warning(f"未找到运行结果表模板，按标准表头新建: {self.path}")
                 self._create_empty()
 
         self.workbook = openpyxl.load_workbook(self.path)

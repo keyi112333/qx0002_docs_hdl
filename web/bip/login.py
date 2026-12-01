@@ -10,26 +10,18 @@
 筛选、下载、附件解包等逻辑不在本模块内。
 """
 import re
+import time
 
 from config.credentials import get_credential
 from config.config_loader import ConfigError
 from log.loggingConfig import logger
-from web.browser import BrowserManager
+from web.browser import create_browser
 
 LOGIN_PATH = "/yonbip/resources/uap/rbac/login/main/index.html"
 DEFAULT_LOGIN_ENV = "谦信集团正式环境"
 MENU_NAME = "销售报关单"
 # 工作台顶栏搜索框：不同环境/版本的可访问名可能带空格或额外字符。
 SEARCH_BOX_PATTERN = re.compile(r"Alt\+K.*搜索")
-
-
-def _as_bool(value, default: bool = False) -> bool:
-    """配置表里的布尔值可能是 True/False 字符串或“是/否”。"""
-    if value is None or str(value).strip() == "":
-        return default
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in ("1", "true", "yes", "y", "是")
 
 
 class BipLogin:
@@ -68,11 +60,7 @@ class BipLogin:
                 pass
             return self.page
         if self.browser is None:
-            self.browser = BrowserManager(
-                headless=_as_bool(self.config.get("系统配置.无头模式"), False),
-                browser_type="chromium",
-                channel=str(self.config.get("系统配置.浏览器通道") or "").strip() or None,
-            )
+            self.browser = create_browser(self.config)
             self.browser.start()
         self.page = self.browser.get_page()
         self.page.goto(self.login_url)
@@ -103,32 +91,84 @@ class BipLogin:
             raise RuntimeError("BIP登录后未进入工作台（未找到搜索框）") from exc
 
     def search_menu(self, name: str = MENU_NAME):
-        """工作台 Alt+K 搜索并打开菜单，返回弹出的业务页面。"""
-        self._activate_workbench_search().click()
-        self.page.wait_for_timeout(400)
+        """工作台 Alt+K 搜索并打开菜单，返回弹出的业务页面。
+
+        与录制一致：搜索框第一次点击只“唤起搜索”（可访问名从 Alt+K唤起搜索
+        变成 Alt+K取消搜索），第二次点击才聚焦输入框；随后直接 fill 搜索词，
+        等下拉出现后点击文案完全等于菜单名的项（避免点到“共享中心xxx”等）。
+        键盘输入依赖焦点，搜索框被重建时容易丢字，因此不再使用键盘输入。
+        """
         last_error = None
         for attempt in range(2):
-            if attempt == 0:
-                # 点击后搜索框常被重建/接管，先按键盘输入（焦点在搜索框内）
-                self.page.keyboard.type(name, delay=50)
-            else:
-                try:
-                    self._workbench_frame().get_by_role(
-                        "textbox", name=SEARCH_BOX_PATTERN).first.fill(name, timeout=8000)
-                except Exception as exc:
-                    logger.warning("BIP搜索框重新定位后输入失败: %s", exc)
-            self.page.wait_for_timeout(1000)
             try:
+                box = self._activate_workbench_search()
+                box.click()
+                box.click()
                 with self.page.expect_popup(timeout=60000) as info:
-                    self._find_menu_item(name).click(timeout=15000)
+                    box.fill(name)
+                    self.page.wait_for_timeout(800)
+                    self._click_search_item(name)
                 page = info.value
                 page.wait_for_load_state()
                 logger.info("BIP已打开菜单: %s", name)
                 return page
             except Exception as exc:
                 last_error = exc
-                logger.warning("BIP搜索菜单【%s】第%d次点击失败: %s", name, attempt + 1, exc)
+                logger.warning("BIP搜索菜单【%s】第%d次打开失败: %s", name, attempt + 1, exc)
+                self._reset_search_box()
         raise RuntimeError(f"BIP打开【{name}】失败: {last_error}")
+
+    def _click_search_item(self, name: str) -> None:
+        """点击搜索下拉中文本完全等于菜单名的项
+
+        下拉项可能是 menuitem / option / link / a / 普通文本，且可能同时出现
+        共享中心等同名包含项，必须精确匹配文本后再点击。
+        """
+        makers = (
+            lambda scope: scope.get_by_role("menuitem", name=name, exact=True),
+            lambda scope: scope.get_by_role("option", name=name, exact=True),
+            lambda scope: scope.get_by_role("link", name=name, exact=True),
+            lambda scope: scope.locator("a").filter(
+                has_text=re.compile(rf"^\s*{re.escape(name)}\s*$")),
+            lambda scope: scope.get_by_text(name, exact=True),
+        )
+        deadline = time.time() + 15000
+        while time.time() < deadline:
+            for scope in (self._workbench_frame(), self.page):
+                for maker in makers:
+                    try:
+                        items = maker(scope)
+                        count = items.count()
+                    except Exception:
+                        continue
+                    for index in range(count):
+                        item = items.nth(index)
+                        try:
+                            if not item.is_visible():
+                                continue
+                            text = " ".join((item.inner_text(timeout=1000) or "").split())
+                            if text != name:
+                                continue
+                            item.click()
+                            logger.info("BIP已点击搜索结果: %s", name)
+                            return
+                        except Exception:
+                            continue
+            self.page.wait_for_timeout(300)
+        raise RuntimeError(f"BIP搜索结果中未找到菜单: {name}")
+
+    def _reset_search_box(self) -> None:
+        """失败重试前清空搜索词并关闭下拉"""
+        try:
+            box = self._workbench_frame().get_by_role(
+                "textbox", name=SEARCH_BOX_PATTERN).first
+            box.fill("", timeout=5000)
+        except Exception:
+            pass
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
 
     def _switch_login_env(self, frame) -> None:
         """登录页初始环境不固定，必须切换为配置的正式环境（默认谦信集团正式环境）。
@@ -220,16 +260,6 @@ class BipLogin:
             except Exception:
                 continue
         return False
-
-    def _find_menu_item(self, name: str):
-        """搜索结果可能在 #forwardFrame，也可能被门户浮层挂到顶层文档。"""
-        pattern = re.compile(rf"^{re.escape(name)}$")
-        candidate = self._workbench_frame().locator("div").filter(has_text=pattern).first
-        try:
-            candidate.wait_for(state="visible", timeout=5000)
-            return candidate
-        except Exception:
-            return self.page.locator("div").filter(has_text=pattern).first
 
     def _workbench_frame(self):
         return self.page.frame_locator("#forwardFrame")

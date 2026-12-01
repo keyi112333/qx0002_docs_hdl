@@ -17,6 +17,8 @@ LOGGED_IN_TIMEOUT = 15000
 # 登录页 #info 中的过程提示与真正的错误提示
 LOGIN_PROGRESS_HINTS = ("请稍等", "登录中", "正在登录", "正在处理")
 LOGIN_ERROR_HINTS = ("错误", "失败", "不正确", "无效", "不存在", "锁定", "异常", "过期", "拒绝")
+# U盾未插好/驱动异常时会弹出“连接卡介质失败（错误代码：50040/50070/...）”
+CARD_ERROR_HINT = "连接卡介质失败"
 
 
 class SingleWindowLogin(BasePage):
@@ -70,6 +72,11 @@ class SingleWindowLogin(BasePage):
         deadline = time.time() + timeout / 1000
         last_message = ""
         while time.time() < deadline:
+            card_error = self._dismiss_card_error()
+            if card_error:
+                raise RuntimeError(
+                    f"单一窗口登录失败: {card_error}（U盾连接失败，请检查U盾是否插好、驱动是否正常）"
+                )
             try:
                 url = self.page.url
                 if "cas/login" not in url and "login.swdo" not in url:
@@ -94,6 +101,44 @@ class SingleWindowLogin(BasePage):
             self.page.wait_for_timeout(500)
 
         raise RuntimeError("单一窗口登录超时，请检查U盾是否就绪、卡口令是否正确")
+
+    def _dismiss_card_error(self) -> str:
+        """处理U盾连接失败弹窗：返回提示文本并关闭弹窗
+
+        卡介质登录可能弹出“连接卡介质失败（错误代码：50040/50070/...）”，
+        此时页面不会跳转，应尽快报错，而不是等登录超时。
+        """
+        hint = self.page.get_by_text(CARD_ERROR_HINT)
+        try:
+            targets = [hint.nth(index) for index in range(hint.count())]
+        except Exception:
+            return ""
+
+        visible = None
+        for target in targets:
+            try:
+                if target.is_visible():
+                    visible = target
+                    break
+            except Exception:
+                continue
+        if visible is None:
+            return ""
+
+        try:
+            text = " ".join(visible.inner_text().split())
+        except Exception:
+            text = CARD_ERROR_HINT
+        logger.warning(f"登录页提示U盾连接失败: {text}")
+
+        confirm = self.page.locator("#modalOverlay").get_by_role("button", name="确定")
+        if confirm.count() == 0:
+            confirm = self.page.get_by_role("button", name="确定")
+        try:
+            confirm.first.click(timeout=3000)
+        except Exception as e:
+            logger.warning(f"关闭U盾连接失败提示失败: {e}")
+        return text
 
     def _wait_logged_in(self) -> None:
         """在门户首页确认登录态：页头“登录”入口消失后才算登录成功"""

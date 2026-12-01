@@ -17,13 +17,14 @@
 - 必需单据缺失时该单运行状态记“失败-下载失败”，已下载文件保留；
 - 结果表按报关单号 upsert，写入详情解析出的 BIP/报关单字段、文件路径与状态。
 """
+import re
 import time
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from core.task_base import TaskBase
 from data_processing.declaration import ManualError, ParseError, parse_detail
-from data_processing.result_table import open_result_table, year_of
+from data_processing.result_table import COL_DETAIL_PATH, open_result_table, year_of
 from data_processing.rules import (
     DOC_BONDED,
     DOC_DECLARATION,
@@ -36,16 +37,19 @@ from data_processing.rules import (
     FAIL_PARSE,
     MANUAL,
     PATH_COLUMNS,
+    TO_RERUN,
+    declaration_from_result,
     need_bonded,
     required_docs,
+    resolve_range,
     result_row_from_declaration,
     result_row_from_list_item,
 )
 from log.loggingConfig import logger
 from utils.credential import get_password
 from utils.naming import build_document_path
-from web.browser import BrowserManager
-from web.chinaport.declaration import ChinaPortDeclarationExport
+from web.browser import create_browser
+from web.chinaport.declaration import ChinaPortDeclarationExport, DeclarationNotReady
 from web.chinaport.login import DEFAULT_URL as CHINAPORT_DEFAULT_URL, ChinaPortLogin
 from web.single_window.bonded_list import DEFAULT_HOME_URL, BondedListQuery
 from web.single_window.declaration import DeclarationExport
@@ -76,6 +80,8 @@ class DownloadSubtask(TaskBase):
         policy = str(self.config.get("业务参数.同名文件处理", "overwrite") or "overwrite").strip()
         self.file_policy = "skip" if mode == "rerun" else policy
         self.bonded_keyword = str(self.config.get("业务参数.保税核注清单触发词", "进料") or "进料")
+        codes = str(self.config.get("业务参数.核注清单随附单证代码", "a") or "a")
+        self.bonded_doc_codes = [code for code in re.split(r"[,，、;；\s]+", codes) if code]
         self.tables = context.get("result_tables") or {}
         self._bonded = None
 
@@ -90,8 +96,17 @@ class DownloadSubtask(TaskBase):
         if exporter is None and goods_page is not None:
             exporter = self._build_exporter(goods_page)
 
-        # 阶段一：货物申报（详情导出 + 四类单据，全部先暂存）
-        records = [self._download_goods_declaration(item, exporter) for item in todo]
+        # 阶段一：货物申报（详情导出 + 四类单据，全部先暂存；已有单据不再重复下载）
+        records = []
+        for item in todo:
+            plan = getattr(item, "plan", None)
+            if plan is not None and not plan.needs_download:
+                record = self._record_from_existing(item, plan)
+            else:
+                record = self._download_goods_declaration(item, exporter)
+            records.append(record)
+            # 每个节点处理完一单立即回写，避免中断后补跑判断失真
+            self._persist(record, final=False)
         # 阶段二：关闭货物申报页面并回首页
         self._close_goods_page()
 
@@ -103,10 +118,10 @@ class DownloadSubtask(TaskBase):
             except Exception as e:
                 logger.exception(f"{self.company_name} {phase.__name__} 阶段异常: {e}")
 
-        # 阶段六：回写运行结果表
+        # 阶段六：回写运行结果表（终态校验必需单据是否齐全）
         for record in records:
             try:
-                self._finalize(record)
+                self._persist(record, final=True)
             except Exception as e:
                 logger.error(f"[{record['item'].no}] 结果表写入失败: {e}")
 
@@ -115,20 +130,48 @@ class DownloadSubtask(TaskBase):
         self.context.set("download_records", records)
         return True
 
+    def _record_from_existing(self, item, plan) -> dict:
+        """非新增且单据已齐全：不下载，直接用结果表数据组装记录进入 BIP 绑定"""
+        started = datetime.now()
+        declaration = declaration_from_result(plan.result_row) if plan.result_row else None
+        supervision = item.supervision_mode or str((plan.result_row or {}).get("监管方式") or "")
+        record = {
+            "item": item,
+            "decl": declaration,
+            "parse_error": "",
+            "detail_path": self._existing_detail(plan, item),
+            "temp_docs": {},
+            "docs": dict(plan.existing_docs),
+            "errors": [],
+            "status": DOWNLOADED,
+            "bonded_required": need_bonded(supervision, self.bonded_keyword),
+            "started": started,
+            "from_result": True,
+        }
+        if declaration is None:
+            record["status"] = FAIL_PARSE
+            record["errors"].append("结果表缺少可用的报关单数据，无法继续绑定")
+        else:
+            logger.info(f"[{item.no}] 单据已齐全，跳过下载（复用结果表路径 {len(record['docs'])} 个）")
+        return record
+
     # ------------------------------------------------------------------ 阶段一：货物申报
     def _download_goods_declaration(self, item, exporter) -> dict:
         started = datetime.now()
+        plan = getattr(item, "plan", None)
+        existing = dict(plan.existing_docs) if plan else {}
         record = {
             "item": item,
             "decl": None,
             "parse_error": "",
             "detail_path": None,
             "temp_docs": {},
-            "docs": {},
+            "docs": dict(existing),
             "errors": [],
             "status": DOWNLOADED,
             "bonded_required": False,
             "started": started,
+            "from_result": False,
         }
         if exporter is None:
             record["status"] = FAIL_PARSE
@@ -136,24 +179,31 @@ class DownloadSubtask(TaskBase):
             return record
 
         bill_no = item.no
-        logger.info(f"[{bill_no}] 开始下载（统一编号={item.unified_no}）")
-        self.detail_dir.mkdir(parents=True, exist_ok=True)
-        detail_target = self.detail_dir / (
-            f"{item.unified_no or bill_no}-报关单详情-{time.strftime('%Y%m%d %H%M%S')}.xlsx"
-        )
-        try:
-            # 按结果表记录的“最近操作时间段”重设时间条件，避免早前分段的单查不到
-            window = getattr(item, "update_window", None)
-            if window:
-                exporter.query_by_no(item.unified_no, window[0], window[1])
-            else:
-                exporter.query_by_no(item.unified_no)
-            record["detail_path"] = self._call(exporter.export_detail, item.unified_no, detail_target)
-        except Exception as e:
-            logger.error(f"[{bill_no}] 报关单详情导出失败: {e}")
-            record["status"] = FAIL_PARSE
-            record["errors"].append(f"报关单详情导出失败: {e}")
-            return record
+        logger.info(f"[{bill_no}] 开始下载（统一编号={item.unified_no}，已有单据 {len(existing)} 个）")
+        existing_detail = self._existing_detail(plan, item)
+        if existing_detail is not None:
+            record["detail_path"] = existing_detail
+            logger.info(f"[{bill_no}] 报关单详情已存在，跳过重复导出: {existing_detail}")
+        else:
+            self.detail_dir.mkdir(parents=True, exist_ok=True)
+            detail_target = self.detail_dir / (
+                f"{item.unified_no or bill_no}-报关单详情-{time.strftime('%Y%m%d %H%M%S')}.xlsx"
+            )
+            try:
+                # 按结果表记录的“最近操作时间段”重设时间条件，避免早前分段的单查不到
+                window = getattr(item, "update_window", None)
+                if window:
+                    exporter.query_by_no(item.unified_no, window[0], window[1])
+                else:
+                    exporter.query_by_no(item.unified_no)
+                record["detail_path"] = self._call(
+                    exporter.export_detail, item.unified_no, detail_target
+                )
+            except Exception as e:
+                logger.error(f"[{bill_no}] 报关单详情导出失败: {e}")
+                record["status"] = FAIL_PARSE
+                record["errors"].append(f"报关单详情导出失败: {e}")
+                return record
 
         staging = self.staging_dir / (item.unified_no or bill_no)
         self._download_print_docs(record, exporter, staging)
@@ -166,8 +216,11 @@ class DownloadSubtask(TaskBase):
         return record
 
     def _download_print_docs(self, record, exporter, save_dir) -> None:
-        """放行通知单、电子委托协议（打印预览方式下载，先存暂存目录）"""
+        """放行通知单、电子委托协议（打印预览方式下载，先存暂存目录；已有则跳过）"""
         for doc_type in (DOC_RELEASE, DOC_ENTRUST):
+            if doc_type in record["docs"]:
+                logger.info(f"[{record['item'].no}] {doc_type} 已有，跳过下载")
+                continue
             try:
                 saved = self._call(
                     exporter.download_documents,
@@ -186,8 +239,11 @@ class DownloadSubtask(TaskBase):
                 record["errors"].append(f"{doc_type}下载失败: {e}")
 
     def _download_invoice_packing(self, record, exporter, save_dir) -> None:
-        """发票、装箱单（随附单据页下载，两类同页，按组重试）"""
+        """发票、装箱单（随附单据页下载，两类同页，按组重试；两类都已有时跳过）"""
         doc_types = (DOC_INVOICE, DOC_PACKING)
+        if all(doc_type in record["docs"] for doc_type in doc_types):
+            logger.info(f"[{record['item'].no}] 发票/装箱单已有，跳过下载")
+            return
         try:
             saved = self._call(
                 exporter.download_invoice_packing,
@@ -200,6 +256,8 @@ class DownloadSubtask(TaskBase):
             saved = {}
 
         for doc_type in doc_types:
+            if doc_type in record["docs"]:
+                continue
             path = saved.get(doc_type) or Path(save_dir) / f"{record['item'].unified_no}-{doc_type}.pdf"
             if self._valid(path):
                 record["temp_docs"][doc_type] = Path(path)
@@ -238,6 +296,7 @@ class DownloadSubtask(TaskBase):
                     supervision_mode=item.supervision_mode,
                     export_date_fallback=item.export_date,
                     unified_no=item.unified_no,
+                    bonded_doc_codes=self.bonded_doc_codes,
                 )
             except (ParseError, ManualError) as e:
                 logger.error(f"[{item.no}] 报关单详情解析失败: {e}")
@@ -287,6 +346,7 @@ class DownloadSubtask(TaskBase):
             if record["decl"] is not None
             and record["bonded_required"]
             and len(record["decl"].bonded_nos) == 1
+            and DOC_BONDED not in record["docs"]
         ]
         if not pending:
             return
@@ -303,11 +363,15 @@ class DownloadSubtask(TaskBase):
         try:
             for record in pending:
                 self._download_bonded_one(record, bonded)
+                self._persist(record, final=False)
         finally:
             self._close_bonded()
 
     def _download_bonded_one(self, record, bonded) -> None:
         declaration = record["decl"]
+        if DOC_BONDED in record["docs"]:
+            logger.info(f"[{declaration.no}] 保税核注清单已有，跳过下载")
+            return
         target = self._target(declaration, DOC_BONDED)
         if target is None:
             record["docs"][DOC_BONDED] = self._existing_path(declaration, DOC_BONDED)
@@ -319,8 +383,7 @@ class DownloadSubtask(TaskBase):
         if window:
             start, end = window
         else:
-            end = date.today()
-            start = end - timedelta(days=int(self.config.get("业务参数.查询最近操作天数", 62)) - 1)
+            start, end = resolve_range(self.config, self.company)
 
         try:
             logger.info(
@@ -385,7 +448,10 @@ class DownloadSubtask(TaskBase):
     # ------------------------------------------------------------------ 电子口岸
     def _download_chinaport(self, records) -> None:
         """单一窗口全部完成后，登录电子口岸逐单下载报关单（含出口退税联）"""
-        pending = [r for r in records if r["decl"] is not None]
+        pending = [
+            r for r in records
+            if r["decl"] is not None and DOC_DECLARATION not in r["docs"]
+        ]
         if not pending:
             return
 
@@ -398,7 +464,7 @@ class DownloadSubtask(TaskBase):
         # 电子口岸需另起浏览器：Playwright 同步 API 不允许同一线程内嵌套启动第二个实例，
         # 单一窗口单据与保税核注清单已全部处理完，先关闭单一窗口浏览器再登录电子口岸
         self._close_single_window_browser()
-        browser = BrowserManager(headless=self._headless(), channel=self.config.get("系统配置.浏览器通道", "msedge"))
+        browser = create_browser(self.config)
         try:
             browser.start()
             password = get_password(credential_target)
@@ -416,9 +482,25 @@ class DownloadSubtask(TaskBase):
                 if target is None:
                     record["docs"][DOC_DECLARATION] = self._existing_path(declaration, DOC_DECLARATION)
                     logger.info(f"[{declaration.no}] 报关单已存在，按 skip 策略复用")
+                    self._persist(record, final=False)
                     continue
                 try:
                     exporter.query(declaration.no)
+                except DeclarationNotReady as e:
+                    # 海关数据尚未传输完成：跳过该单继续下一条，记“待补跑”由下次运行重新下载
+                    logger.info(f"[{declaration.no}] {e}，跳过该单继续下一条")
+                    record["declaration_pending"] = True
+                    record["status"] = TO_RERUN
+                    record["errors"].append(str(e))
+                    self._persist(record, final=False)
+                    continue
+                except Exception as e:
+                    logger.error(f"[{declaration.no}] 电子口岸报关单查询失败: {e}")
+                    record["errors"].append(f"报关单下载失败: {e}")
+                    self._persist(record, final=False)
+                    continue
+
+                try:
                     path = self._call(exporter.download_declaration, declaration.no, target)
                     if self._valid(path):
                         record["docs"][DOC_DECLARATION] = path
@@ -427,6 +509,7 @@ class DownloadSubtask(TaskBase):
                 except Exception as e:
                     logger.error(f"[{declaration.no}] 电子口岸报关单下载失败: {e}")
                     record["errors"].append(f"报关单下载失败: {e}")
+                self._persist(record, final=False)
         except Exception as e:
             logger.error(f"{self.company_name} 电子口岸登录/下载失败: {e}")
             for record in pending:
@@ -435,16 +518,32 @@ class DownloadSubtask(TaskBase):
             browser.close()
 
     # ------------------------------------------------------------------ 阶段六：结果落表
-    def _finalize(self, record) -> None:
+    def _persist(self, record, final: bool = False) -> None:
+        """按节点回写结果表；final=True 时校验必需单据并落终态"""
         item = record["item"]
         declaration = record["decl"]
 
-        if declaration is not None:
+        if final and declaration is not None:
             required = required_docs(record["bonded_required"])
+            if record.get("declaration_pending"):
+                # 海关数据未传输完成而跳过的单，报关单本次不要求齐全，状态保持“待补跑”
+                required = tuple(doc_type for doc_type in required if doc_type != DOC_DECLARATION)
             missing = [doc_type for doc_type in required if not self._valid(record["docs"].get(doc_type))]
-            if missing and record["status"] == DOWNLOADED:
-                record["status"] = FAIL_DOWNLOAD
-                record["errors"].append(f"缺失单据: {','.join(missing)}")
+            missing_token = f"缺失单据: {','.join(missing)}"
+            if missing:
+                if record["status"] == DOWNLOADED:
+                    record["status"] = FAIL_DOWNLOAD
+                if missing_token not in record["errors"]:
+                    record["errors"].append(missing_token)
+
+        if declaration is None:
+            if record["parse_error"]:
+                record["status"] = FAIL_PARSE
+            values = {}
+        elif record.get("from_result"):
+            # 复用结果表数据的单不覆盖原有 BIP 字段，只补路径与状态
+            values = {}
+        else:
             # 详情里有值的字段以详情为准，详情无值的用列表导出兜底，两边都没有则留空
             values = result_row_from_list_item(item)
             values.update({
@@ -452,20 +551,20 @@ class DownloadSubtask(TaskBase):
                 for key, value in result_row_from_declaration(declaration).items()
                 if value not in ("", None)
             })
-        else:
-            if record["parse_error"]:
-                record["status"] = FAIL_PARSE
-            values = {}
 
         # 已下载但未归档的单据（解析失败时）也记录路径，避免重复下载
         for doc_type, path in record["docs"].items():
             column = PATH_COLUMNS.get(doc_type)
-            if column:
+            if column and self._valid(path):
                 values[column] = self._absolute(path)
+
+        # 记录详情导出文件，补跑时按此路径复用，避免重复导出
+        if self._valid(record.get("detail_path")):
+            values[COL_DETAIL_PATH] = self._absolute(record["detail_path"])
 
         values.update({
             "运行状态": record["status"],
-            "异常原因": "；".join(record["errors"]),
+            "异常原因": "；".join(dict.fromkeys(record["errors"])),
             "开始时间": record["started"].strftime("%Y-%m-%d %H:%M:%S"),
             "结束时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
@@ -490,6 +589,18 @@ class DownloadSubtask(TaskBase):
         return DeclarationExport(
             goods_page, page_timeout=self._page_timeout(), download_timeout=self._download_timeout()
         )
+
+    def _existing_detail(self, plan, item):
+        """结果表已记录且文件仍存在时复用报关单详情导出文件，避免补跑重复导出"""
+        row = (plan.result_row if plan is not None else None) or {}
+        text = str(row.get(COL_DETAIL_PATH) or "").strip()
+        if not text:
+            return None
+        path = Path(text)
+        if self._valid(path):
+            return path
+        logger.warning(f"[{item.no}] 结果表记录的报关单详情不存在，重新导出: {text}")
+        return None
 
     def _call(self, func, *args, **kwargs):
         """按“单据下载重试次数”重试，全部失败后抛出最后一次异常"""
@@ -540,9 +651,3 @@ class DownloadSubtask(TaskBase):
 
     def _download_timeout(self) -> int:
         return int(self.config.get("系统配置.下载超时(秒)", 60)) * 1000
-
-    def _headless(self) -> bool:
-        value = self.config.get("系统配置.无头模式", False)
-        if isinstance(value, bool):
-            return value
-        return str(value).strip().lower() in ("true", "1", "yes", "是")

@@ -31,6 +31,8 @@ DETAIL_EXPORT_BUTTON = "详情导出"
 PREVIEW_TEXT = "打印预览"
 ATTACHMENT_BUTTON = "随附单据"
 ATTACHMENT_DOCS = ("发票", "装箱单")
+# 随附单据行等待时长（毫秒）：发票/装箱单可能还没上传，找不到属正常情况，不必长时间等待
+ATTACHMENT_ROW_TIMEOUT = 6000
 
 # 需要下载的三类单据：(单据名称, 打印按钮名称)
 DOCUMENT_BUTTONS = (
@@ -287,37 +289,53 @@ class DeclarationExport(BasePage):
 
         录制脚本里点到的是“发票/文件名”单元格，实际要行内的【下载】才会出文件；
         下载完成后关闭单据页并返回报关数据查询，便于继续处理下一条。
+        发票/装箱单可能还没上传，随附单据里找不到时按“暂缺”跳过，不算失败。
         传入 resolve_path 时按 4.3 规则命名目标文件。
         """
         list_frame = self._find_frame()
         list_frame.get_by_role("link", name=cus_ciq_no).click()
 
         detail = self._find_frame_with_button(ATTACHMENT_BUTTON)
-        self._confirm_dialog(detail)
-        detail.get_by_role("button", name=re.compile(ATTACHMENT_BUTTON)).click()
+        try:
+            self._confirm_dialog(detail)
+            detail.get_by_role("button", name=re.compile(ATTACHMENT_BUTTON)).click()
 
-        out_dir = Path(save_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = Path(save_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
 
-        saved = {}
-        for doc_name in ATTACHMENT_DOCS:
-            row = detail.get_by_role("row", name=re.compile(doc_name)).first
-            try:
-                row.wait_for(timeout=self.page_timeout)
-            except PlaywrightTimeoutError:
-                raise RuntimeError(f"随附单据中未找到 {doc_name}: {cus_ciq_no}") from None
+            saved = {}
+            for doc_name in ATTACHMENT_DOCS:
+                row = detail.get_by_role("row", name=re.compile(doc_name)).first
+                try:
+                    row.wait_for(timeout=ATTACHMENT_ROW_TIMEOUT)
+                except PlaywrightTimeoutError:
+                    # 附件可能尚未上传，找不到不算异常，跳过继续
+                    logger.info(f"随附单据中暂无{doc_name}（可能尚未上传），跳过: {cus_ciq_no}")
+                    continue
 
-            path = self.save_download(
-                lambda: self._click_row_download(row, detail),
-                (Path(resolve_path(doc_name, out_dir / f"{cus_ciq_no}-{doc_name}.pdf"))
-                 if resolve_path else out_dir / f"{cus_ciq_no}-{doc_name}.pdf"),
-            )
-            saved[doc_name] = path
-            logger.info(f"附件下载完成: {doc_name} -> {path}")
+                path = self.save_download(
+                    lambda: self._click_row_download(row, detail),
+                    (Path(resolve_path(doc_name, out_dir / f"{cus_ciq_no}-{doc_name}.pdf"))
+                     if resolve_path else out_dir / f"{cus_ciq_no}-{doc_name}.pdf"),
+                )
+                saved[doc_name] = path
+                logger.info(f"附件下载完成: {doc_name} -> {path}")
 
-        self._close_declaration(detail)
-        self.back_to_query()
-        return saved
+            return saved
+        finally:
+            # 单据缺失等异常也要关闭单据页，否则单据页会遮住报关数据查询页，导致后续单据全部查不到
+            self._restore_query_page(detail)
+
+    def _restore_query_page(self, detail) -> None:
+        """关闭单据页并返回报关数据查询（异常时仅告警，不影响原始报错）"""
+        try:
+            self._close_declaration(detail)
+        except Exception as e:
+            logger.warning(f"关闭单据页失败: {e}")
+        try:
+            self.back_to_query()
+        except Exception as e:
+            logger.warning(f"返回报关数据查询失败: {e}")
 
     def back_to_query(self) -> None:
         """返回报关数据查询（综合查询菜单可能是收起状态，需要先展开）"""

@@ -59,7 +59,7 @@ class _ConfigProxy:
         self._days = days
 
     def get(self, key, default=None):
-        if self._days and key == "业务参数.查询最近操作天数":
+        if self._days and key in ("系统配置.最近操作时间", "业务参数.查询最近操作天数"):
             return self._days
         return self._base.get(key, default)
 
@@ -87,6 +87,8 @@ def parse_args() -> argparse.Namespace:
                         help="只生成待处理清单并写入结果表，不下载单据")
     parser.add_argument("--bip-file", default="",
                         help="直接从该 Excel 读取 BIP 已上传附件数据，不查询 BIP 数据库（测试/重跑用）")
+    parser.add_argument("--status-file", default="",
+                        help="直接从该 Excel 读取 BIP 单据状态，不查询 BIP 数据库（测试/重跑用）")
     return parser.parse_args()
 
 
@@ -127,6 +129,9 @@ def main() -> int:
     started = time.time()
     config = load_config(args.days)
     company = select_company(config, args.company)
+    if args.days:
+        # 覆盖公司盾配置中的“最近操作时间”，便于小范围试跑
+        company["最近操作时间"] = args.days
     company_name = str(company.get("公司名称") or "").strip()
     print(f"公司={company_name} 模式={args.mode} 查询天数={args.days or '配置值'} "
           f"最多下载={args.max_bills or '全部'}")
@@ -142,7 +147,11 @@ def main() -> int:
         bip_file = Path(args.bip_file) if args.bip_file else None
         if bip_file:
             print(f"BIP 附件数据来源: 本地文件 {bip_file}（不查询数据库）")
-        declaration = DeclarationSubtask(context, company, args.mode, bip_file=bip_file)
+        status_file = Path(args.status_file) if args.status_file else None
+        if status_file:
+            print(f"BIP 单据状态来源: 本地文件 {status_file}（不查询数据库）")
+        declaration = DeclarationSubtask(
+            context, company, args.mode, bip_file=bip_file, status_file=status_file)
         if not declaration.run():
             print("PASS 未生成待处理清单（无数据或无交集），流程结束")
             return 0
